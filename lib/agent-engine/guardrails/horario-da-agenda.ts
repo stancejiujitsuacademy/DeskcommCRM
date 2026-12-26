@@ -31,6 +31,8 @@ export interface HorariosDaAgenda {
   doContato: readonly string[];
   /** `crm_book_appointment`/`crm_reschedule_appointment` gravou com sucesso neste turno. */
   marcouNesteTurno: boolean;
+  /** A marcação foi RECUSADA neste turno (`marcado`/`remarcado` false) — nenhuma outra gravou. */
+  recusouNesteTurno?: boolean;
   /** Quantas vezes este gate já vetou neste turno — escala o ensino. */
   vetosAnteriores: number;
 }
@@ -100,7 +102,28 @@ const CONFIRMACAO = [
   /\b(confirmad|agendad|marcad|reservad)[oa]s?\s*(com sucesso|para voce|pra voce)\b/,
   /\b(agendamento|consulta|teleconsulta|reserva)\s+(confirmad|feit|realizad)[oa]\b/,
 ];
-const NEGACAO = /\b(nao|ainda nao|sem)\s+(\w+\s+){0,2}$/;
+// Inglês e espanhol: o cliente da academia escreve nessas línguas. Só formas de ESTADO —
+// "to get Laura booked in" e "once it's booked" pedem dados, não afirmam.
+const CONFIRMACAO_OUTRAS = [
+  /\ball (booked|set|confirmed)\b/,
+  /\b(is|are|you're|she's|he's|it's|that's|they're|we've got you)\s+(now\s+|all\s+)*(booked|confirmed|scheduled|rescheduled)\b/,
+  /\b(has|have|i've|we've)\s+(now\s+)?(been\s+)?(booked|confirmed|scheduled|rescheduled)\b/,
+  /\b(booking|trial|class|appointment)\s+(is\s+)?(now\s+)?(booked|confirmed)\b/,
+  /\b(esta|queda|ha quedado)\s+(confirmad|reservad|agendad)[oa]\b/,
+];
+const NEGACAO = /\b(nao|ainda nao|sem|not|no|once|when|after|until|if)\s+(\S+\s+){0,3}$/;
+
+const MESES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+const DIA_MES = new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+of)?\\s+(${MESES.join('|')})\\b`, 'gi');
+const MES_DIA = new RegExp(`\\b(${MESES.join('|')})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b`, 'gi');
+
+/** "5 January" / "January 5th" → "5/1", para a conferência da afirmação de marcação. */
+function datasPorExtenso(corpo: string): string {
+  const num = (mes: string) => MESES.indexOf(mes.toLowerCase()) + 1;
+  return corpo
+    .replace(DIA_MES, (_t, dia: string, mes: string) => `${dia}/${num(mes)}`)
+    .replace(MES_DIA, (_t, mes: string, dia: string) => `${dia}/${num(mes)}`);
+}
 
 function semAcento(texto: string): string {
   return texto.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
@@ -186,11 +209,14 @@ export function horariosCitados(corpo: string, agora: Date, fuso: string): Horar
 
 export function afirmaQueMarcou(corpo: string): boolean {
   const b = semAcento(corpo);
-  return CONFIRMACAO.some((re) => {
+  const afirma = (re: RegExp) => {
     const m = re.exec(b);
     if (!m) return false;
-    return !NEGACAO.test(b.slice(Math.max(0, (m.index ?? 0) - 20), m.index));
-  });
+    // A negação vale dentro da frase: "No problem! All booked" afirma.
+    const antes = b.slice(Math.max(0, (m.index ?? 0) - 25), m.index).split(/[.!?\n]/).pop() ?? '';
+    return !NEGACAO.test(antes);
+  };
+  return CONFIRMACAO.some(afirma) || CONFIRMACAO_OUTRAS.some(afirma);
 }
 
 function minuto(iso: string): number | null {
@@ -214,10 +240,22 @@ export function avaliarHorarios(corpo: string, agora: Date, h: HorariosDaAgenda 
   const escalar = h.vetosAnteriores >= 2;
 
   if (afirmaQueMarcou(corpo) && !h.marcouNesteTurno) {
+    if (h.recusouNesteTurno) {
+      // Depois de uma recusa não há "já estava marcado" que valha: o mesmo telefone pode ter
+      // outra pessoa (um irmão) no mesmo horário.
+      return {
+        pass: false,
+        code: 'agenda_confirmou_sem_marcar',
+        reason:
+          'A marcação foi RECUSADA neste turno: nada foi marcado. Não diga que está marcado e ' +
+          'não passe para um humano por causa disto. Peça ao cliente só o dado que falta, no idioma dele.',
+      };
+    }
     // Falar da consulta que o cliente JÁ tem é legítimo: a data citada precisa ser dela.
+    const datados = horariosCitados(datasPorExtenso(corpo), agora, h.fuso);
     const sobreExistente =
-      citados.length > 0
-        ? citados.every((c) => doContato.has(Math.floor(c.instante / 60_000)))
+      datados.length > 0
+        ? datados.every((c) => doContato.has(Math.floor(c.instante / 60_000)))
         : doContato.size > 0;
     if (!sobreExistente) {
       return {
@@ -282,6 +320,7 @@ export interface ColheitaDaFerramenta {
   /** O instante gravado, só quando a marcação/remarcação gravou. */
   marcados: string[];
   marcou: boolean;
+  recusou: boolean;
   fuso: string | null;
 }
 
@@ -296,7 +335,7 @@ export interface ColheitaDaFerramenta {
  */
 export function colherDaFerramenta(resultado: unknown): ColheitaDaFerramenta {
   const topo = topoDoResultado(resultado);
-  if (topo === null) return { livres: [], marcados: [], marcou: false, fuso: null };
+  if (topo === null) return { livres: [], marcados: [], marcou: false, recusou: false, fuso: null };
   const horarios: unknown[] = Array.isArray(topo.horarios) ? topo.horarios : [];
   const livres = horarios
     .filter((h): h is Record<string, unknown> => typeof h === 'object' && h !== null)
@@ -312,7 +351,8 @@ export function colherDaFerramenta(resultado: unknown): ColheitaDaFerramenta {
     ? [compromisso.starts_at, topo.new_starts_at, topo.starts_at].filter(instanteValido)
     : [];
   const fuso = typeof topo.fuso_da_regra === 'string' && topo.fuso_da_regra ? topo.fuso_da_regra : null;
-  return { livres, marcados, marcou, fuso };
+  const recusou = topo.marcado === false || topo.remarcado === false;
+  return { livres, marcados, marcou, recusou, fuso };
 }
 
 /** A tool de marcação/remarcação gravou? (`marcado`/`remarcado` true, ou devolveu o compromisso). */

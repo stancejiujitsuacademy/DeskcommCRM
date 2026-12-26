@@ -1116,7 +1116,9 @@ async function conferirDados(
     motivo: "dados_obrigatorios_em_falta",
     faltam,
     mensagem:
-      "NADA foi marcado. Peça ao cliente SÓ o que falta, em uma mensagem curta e no idioma dele: " +
+      "NADA foi marcado. Não tente marcar de novo neste turno, não preencha nenhum dado que o cliente " +
+      "não escreveu (nem com o nome do perfil do WhatsApp) e não passe para um humano por causa disto. " +
+      "Peça ao cliente SÓ o que falta, em uma mensagem curta e no idioma dele: " +
       `${faltam.join("; ")}. Não diga que está marcado. Quando ele responder, chame a marcação de novo ` +
       "preenchendo attendee_full_name, attendee_date_of_birth, contact_email" +
       (ehTipoInfantil(nomeDoTipo) ? " e guardian_full_name." : "."),

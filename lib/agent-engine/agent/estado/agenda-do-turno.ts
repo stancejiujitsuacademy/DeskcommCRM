@@ -54,6 +54,7 @@ export function criarAgendaDoTurno(args: {
   const marcados = new Set<string>();
   let chamada = false;
   let marcou = false;
+  let recusou = false;
   let fuso: string | null = null;
   let vetos = 0;
   // Compromissos que o contato JÁ tem: lembrar a consulta dele não é horário inventado.
@@ -91,6 +92,7 @@ export function criarAgendaDoTurno(args: {
       if (colheita.fuso !== null) fuso = colheita.fuso;
       for (const i of colheita.livres) livres.add(i);
       if (colheita.marcou) marcou = true;
+      if (colheita.recusou) recusou = true;
       for (const i of colheita.marcados) marcados.add(i);
     },
     compromissosLidos,
@@ -100,6 +102,7 @@ export function criarAgendaDoTurno(args: {
       livres: [...livres],
       doContato: [...doContato, ...marcados],
       marcouNesteTurno: marcou,
+      recusouNesteTurno: recusou,
       vetosAnteriores: vetos,
     }),
     contarVeto: (codigo) => {
