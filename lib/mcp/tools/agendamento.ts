@@ -28,6 +28,13 @@ import {
   MAXIMO_DE_DIAS,
 } from "@/lib/agenda/consulta";
 import { rotuloDoLocal } from "@/lib/agenda/locais";
+import {
+  dadosQueFaltam,
+  ehTipoInfantil,
+  travaValeParaOTipo,
+  type DadosInformados,
+  type MensagemDaConversa,
+} from "@/lib/agenda/trava-de-dados";
 import { diaLocalISO } from "@/lib/agenda/fuso";
 import { somarDias } from "@/lib/automation/gatilho-de-data-do-funil";
 import { lerServico, primeiroLugarLivre, lugaresDoServico, type DadosDoServico } from "@/lib/agenda/servicos/consulta";
@@ -869,6 +876,10 @@ const marcarShape = {
   participant_name: z.string().trim().min(1).max(120).optional().describe("Nome da pessoa atendida, quando é diferente do contato responsável. Não invente."),
   participants: z.array(z.string().trim().min(1).max(120)).min(1).max(20).optional().describe("Pessoas expressamente solicitadas para o mesmo serviço e horário. Reserva o grupo inteiro ou recusa sem criar parte dele."),
   expected_service_revision: z.number().int().positive().optional().describe("Revisão que voltou da consulta de serviço."),
+  attendee_full_name: z.string().trim().max(120).optional().describe("Aula experimental: nome completo de quem treina, escrito pelo cliente."),
+  attendee_date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Nascimento, YYYY-MM-DD."),
+  contact_email: z.string().trim().max(320).optional().describe("E-mail escrito pelo cliente."),
+  guardian_full_name: z.string().trim().max(120).optional().describe("Aula infantil: nome completo do responsável."),
   title: z.string().min(1).max(200).optional(),
   notes: z
     .string()
@@ -942,6 +953,12 @@ export const crmBookAppointment: McpToolDefinition<typeof marcarShape> = {
             "equipe inclui no convite.",
         };
       }
+      let dadosConferidos: string | null = null;
+      if (ctx.actor.type === "ai_agent" && travaValeParaOTipo(tipo.nome)) {
+        const recusa = await conferirDados(ctx, tipo.nome, input);
+        if (recusa) return recusa;
+        dadosConferidos = resumoDosDados(input);
+      }
       // Sem space_id e o serviço tem lugar (e está habilitado): escolhe uma sala livre.
       // Não grava se nenhuma estiver livre. Só lê `lerServico` quando o tipo é
       // service_enabled — um tipo comum não passa pelo `parse` estrito de
@@ -988,14 +1005,20 @@ export const crmBookAppointment: McpToolDefinition<typeof marcarShape> = {
           contact_id: input.contact_id,
           ...(input.owner_user_id ? { owner_user_id: input.owner_user_id } : {}),
           ...(input.title ? { title: input.title } : {}),
-          ...(input.notes ? { notes: input.notes } : {}),
+          ...(dadosConferidos || input.notes
+            ? { notes: [dadosConferidos, input.notes].filter(Boolean).join("\n").slice(0, 2000) }
+            : {}),
           ...(input.description ? { description: input.description } : {}),
           ...(input.location_details !== undefined
             ? { location_details: input.location_details }
             : {}),
           ...(input.guest_email !== undefined ? { guest_email: input.guest_email } : {}),
-          ...(input.participant_name !== undefined ? { participant_name: input.participant_name } : {}),
-          ...(input.participants !== undefined ? { participants: input.participants } : {}),
+          ...(dadosConferidos
+            ? { participant_name: input.attendee_full_name }
+            : {
+                ...(input.participant_name !== undefined ? { participant_name: input.participant_name } : {}),
+                ...(input.participants !== undefined ? { participants: input.participants } : {}),
+              }),
           ...(input.expected_service_revision !== undefined ? { expected_service_revision: input.expected_service_revision } : {}),
           ...(spaceId !== undefined ? { space_id: spaceId } : {}),
         },
@@ -1057,6 +1080,60 @@ export const crmBookAppointment: McpToolDefinition<typeof marcarShape> = {
     }),
 };
 
+/** Recusa de negócio da trava de dados; `null` = pode marcar. Sem como conferir, recusa. */
+async function conferirDados(
+  ctx: McpContext,
+  nomeDoTipo: string,
+  input: DadosInformados & { starts_at: string; participants?: string[] },
+) {
+  if (input.participants !== undefined && input.participants.length > 1) {
+    return {
+      marcado: false,
+      motivo: "uma_pessoa_por_vez",
+      mensagem: "NADA foi marcado. Aula experimental é marcada uma pessoa por vez, com os dados de cada uma.",
+    };
+  }
+  let mensagens: MensagemDaConversa[] = [];
+  if (ctx.conversaDoTurno) {
+    const { data, error } = await ctx.supabase
+      .from("messages")
+      .select("direction, body, media_derived_text")
+      .eq("organization_id", ctx.organizationId)
+      .eq("conversation_id", ctx.conversaDoTurno)
+      .order("sent_at", { ascending: false })
+      .limit(100);
+    if (!error) {
+      mensagens = (data ?? []).reverse().map((m: Record<string, unknown>) => ({
+        direction: String(m.direction),
+        texto: [m.body, m.media_derived_text].filter(Boolean).join("\n"),
+      }));
+    }
+  }
+  const faltam = dadosQueFaltam(input, mensagens, ehTipoInfantil(nomeDoTipo), input.starts_at);
+  if (faltam.length === 0) return null;
+  return {
+    marcado: false,
+    motivo: "dados_obrigatorios_em_falta",
+    faltam,
+    mensagem:
+      "NADA foi marcado. Peça ao cliente SÓ o que falta, em uma mensagem curta e no idioma dele: " +
+      `${faltam.join("; ")}. Não diga que está marcado. Quando ele responder, chame a marcação de novo ` +
+      "preenchendo attendee_full_name, attendee_date_of_birth, contact_email" +
+      (ehTipoInfantil(nomeDoTipo) ? " e guardian_full_name." : "."),
+  };
+}
+
+function resumoDosDados(d: DadosInformados): string {
+  return [
+    "Dados escritos pelo cliente no chat:",
+    `Aluno: ${d.attendee_full_name}`,
+    `Nascimento: ${d.attendee_date_of_birth}`,
+    ...(d.guardian_full_name ? [`Responsável: ${d.guardian_full_name}`] : []),
+    `E-mail: ${d.contact_email}`,
+    "Telefone confirmado: sim",
+  ].join("\n");
+}
+
 /**
  * O caminho de MARCAÇÃO de quem já TEM a hora na mão — usado pela ferramenta que
  * só marca (`crm_book_appointment`) e pela que consulta E marca numa chamada só
@@ -1082,12 +1159,14 @@ async function marcarHorario(
     participantName?: string;
     serviceRevision?: number;
     spaceId?: string;
+    dados?: DadosInformados;
   },
 ): Promise<unknown> {
   return crmBookAppointment.handler(
     {
       event_type_slug: args.eventTypeSlug,
       starts_at: args.startsAt,
+      ...args.dados,
       contact_id: args.contactId,
       ...(args.ownerUserId !== undefined ? { owner_user_id: args.ownerUserId } : {}),
       ...(args.title !== undefined ? { title: args.title } : {}),
@@ -1106,6 +1185,10 @@ const consultarEMarcarShape = {
   event_type_slug: z.string().min(1).describe("o identificador legível do tipo de atendimento"),
   participant_name: marcarShape.participant_name,
   participants: marcarShape.participants,
+  attendee_full_name: marcarShape.attendee_full_name,
+  attendee_date_of_birth: marcarShape.attendee_date_of_birth,
+  contact_email: marcarShape.contact_email,
+  guardian_full_name: marcarShape.guardian_full_name,
   dia: z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/, "dia deve estar em YYYY-MM-DD")
@@ -1246,6 +1329,12 @@ export const crmFindAndBookAppointment: McpToolDefinition<typeof consultarEMarca
       // agenda confirmou como livre.
       startsAt: achado.inicio.toISOString(),
       contactId: input.contact_id,
+      dados: {
+        attendee_full_name: input.attendee_full_name,
+        attendee_date_of_birth: input.attendee_date_of_birth,
+        contact_email: input.contact_email,
+        guardian_full_name: input.guardian_full_name,
+      },
       ...(input.owner_user_id !== undefined ? { ownerUserId: input.owner_user_id } : {}),
       ...(input.participants !== undefined ? { participants: input.participants } : {}),
       ...(input.participant_name !== undefined ? { participantName: input.participant_name } : {}),

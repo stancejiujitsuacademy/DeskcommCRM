@@ -151,8 +151,8 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
   },
   "crm_list_human_cases": { tokens: 149, motivo: BASE },
   "crm_get_human_case": { tokens: 208, motivo: BASE },
-  "crm_find_and_book_appointment": { tokens: 1155, motivo: BASE },
-  "crm_book_appointment": { tokens: 1330, motivo: BASE },
+  "crm_find_and_book_appointment": { tokens: 1268, motivo: "trava de dados da aula experimental: 4 campos (nome, nascimento, e-mail, responsável). Base: 1155" },
+  "crm_book_appointment": { tokens: 1443, motivo: "trava de dados da aula experimental: 4 campos (nome, nascimento, e-mail, responsável). Base: 1330" },
   "crm_reschedule_appointment": { tokens: 610, motivo: "DES-1952: ganhou `idempotency_key` opcional (+38) — repetir a remarcação com a mesma chave não remarca de novo, no local e no Amigo (pedido do DeskVoice, R7). Base: 572" },
   "crm_cancel_appointment": { tokens: 275, motivo: BASE },
   "crm_confirm_appointment": { tokens: 318, motivo: BASE },
@@ -389,7 +389,8 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
 // +0 na mesma ferramenta (a taxa do funil inteiro passou a existir; a descrição foi reescrita no
 // mesmo peso). MEDIDO pelo próprio teste: 56458.
 // +11 da descrição de `crm_save_org_memory` (a anotação nasce pendente). MEDIDO: 56469 (2026-12-23).
-const TETO_TOTAL = 56469;
+// +224 dos 4 campos da trava de dados nas duas ferramentas de marcar. MEDIDO pelo próprio teste: 56693.
+const TETO_TOTAL = 56693;
 
 const VARIANTE = "schedule_followup (com negócio)";
 
