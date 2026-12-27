@@ -253,6 +253,32 @@ function buildPatterns(target: string): RegExp[] {
   return [...buildPatternsDaAcao(target), ...buildPatternsDoRetorno(target)];
 }
 
+/**
+ * A mesma PASSAGEM em inglês e espanhol (texto já normalizado). Medido num teste real:
+ * "I've asked a member of our team to help get Julia booked in" saiu sem chamada nenhuma,
+ * e o cliente ficaria esperando uma pessoa que ninguém avisou.
+ */
+const QUEM_EN = "(?:(?:a|one) member of (?:our|the) team|(?:our|the) team|someone|a colleague|a (?:team|staff) member)";
+const PASSAGEM_OUTRAS: readonly RegExp[] = [
+  new RegExp(`\\b(?:asked|ask|asking|get|getting)\\b\\s+${QUEM_EN}\\b[^.!?\\n]{0,20}?\\bto\\b`),
+  /\b(?:pass(?:ed|ing)?|forward(?:ed|ing)?|transferr?(?:ed|ing)?|escalat(?:ed|ing|e)|referr?(?:ed|ing)?|hand(?:ed|ing)|flagg?(?:ed|ing))\b[^.!?\n]{0,40}?\b(?:to|with)\b[^.!?\n]{0,20}?\b(?:team|staff|colleague|manager|human)\b/,
+  new RegExp(
+    `\\b${QUEM_EN}(?:\\s+will|['’]ll|\\s+is going to)\\b[^.!?\\n]{0,30}?` +
+      `\\b(?:be in touch|contact you|reply|respond|get back to you|reach out|take over|follow up)\\b`,
+  ),
+  /\b(?:he pedido|he avisado|voy a pedir|pediremos|te paso|le paso|te transfiero|he pasado)\b[^.!?\n]{0,30}?\b(?:equipo|companer[oa])\b/,
+  /\b(?:alguien|un miembro) (?:del|de nuestro) equipo\b[^.!?\n]{0,30}?\b(?:se pondra en contacto|te respondera|te contactara|te escribira)\b/,
+];
+
+/** Oferta em forma de pergunta ("Would you like me to…?") ainda não é passagem feita. */
+function passagemEmOutraLingua(text: string): boolean {
+  return text
+    .split(/(?<=[.!?\n])/)
+    .map((f) => f.trim())
+    .filter((f) => !(f.endsWith("?") && /^(?:would you|do you|shall i|should i|can i|may i|quieres|quiere|puedo)\b/.test(f)))
+    .some((f) => PASSAGEM_OUTRAS.some((re) => re.test(f)));
+}
+
 /** Compilados uma vez no load do módulo — caminho quente sem nome próprio extra. */
 const PATTERNS: readonly RegExp[] = buildPatterns(TARGET);
 const PATTERNS_DA_ACAO: readonly RegExp[] = buildPatternsDaAcao(TARGET);
@@ -364,6 +390,7 @@ function avaliaFamilias(
 ): boolean {
   if (body.trim() === "") return false;
   const text = normalize(body);
+  if (passagemEmOutraLingua(text)) return true;
   if (soPedeConsentimento(text)) return false;
   const target = alvoDoTenant(extraHumanNames);
   return (target === null ? compilados : familia(target)).some((re) => re.test(text));
