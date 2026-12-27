@@ -37,6 +37,7 @@ import {
   type DadosInformados,
   type MensagemDaConversa,
 } from "@/lib/agenda/trava-de-dados";
+import { confirmouOTelefone } from "@/lib/agenda/confirmacao-do-telefone";
 import { diaLocalISO } from "@/lib/agenda/fuso";
 import { somarDias } from "@/lib/automation/gatilho-de-data-do-funil";
 import { lerServico, primeiroLugarLivre, lugaresDoServico, type DadosDoServico } from "@/lib/agenda/servicos/consulta";
@@ -1142,6 +1143,7 @@ async function conferirDados(
     nomeDoTipo,
     ...(anterior.em ? { idadesDesde: anterior.em } : {}),
     anterior: anterior.dados,
+    telefoneConfirmado: await confirmouOTelefone(mensagens),
   });
   if (faltam.length === 0) return { dados, recusa: null };
   return { dados, recusa: {

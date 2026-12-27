@@ -76,15 +76,41 @@ export function datasNoTexto(texto: string): Set<string> {
 const PERGUNTOU_DO_NUMERO = /\b(number|phone|whatsapp|n[uú]mero|telefone|tel[eé]fono)\b/i;
 const CONFIRMOU =
   /(^|[^\p{L}])(yes|yeah|yea|yep|yup|sure|correct|it is|that'?s (right|fine|correct)|this (one|number)|sim|isso|pode ser|s[ií]|claro|este n[uú]mero|esse n[uú]mero)($|[^\p{L}])/iu;
+const NEGOU = /(^|[^\p{L}])(no|not|wrong|isn['’]?t|incorrect|n[aã]o|errad[ao])($|[^\p{L}])/iu;
 const TEM_TELEFONE = /(\+?\d[\s()-]?){10,}/;
 
-/** A pergunta sobre o número foi feita e o cliente respondeu que sim, ou mandou outro número. */
-function telefoneConfirmado(mensagens: MensagemDaConversa[]): boolean {
+const SIM_SOZINHO = /^\s*(yes|yeah|yep|sim|s[ií])[\s.!]*$/iu;
+
+/**
+ * Sem o Jev (`./confirmacao-do-telefone`): a pergunta foi feita e o cliente respondeu que sim sem negar,
+ * ou mandou outro número. `soSimSozinho` vale quando o Jev está ligado e não respondeu.
+ */
+export function telefoneConfirmado(mensagens: MensagemDaConversa[], soSimSozinho = false): boolean {
   const pergunta = mensagens.findIndex((m) => m.direction === "outbound" && PERGUNTOU_DO_NUMERO.test(m.texto));
   if (pergunta < 0) return false;
-  return mensagens
-    .slice(pergunta + 1)
-    .some((m) => m.direction === "inbound" && (CONFIRMOU.test(m.texto) || TEM_TELEFONE.test(m.texto)));
+  const aceita = (t: string) =>
+    TEM_TELEFONE.test(t) || (soSimSozinho ? SIM_SOZINHO.test(t) : CONFIRMOU.test(t) && !NEGOU.test(t));
+  return mensagens.slice(pergunta + 1).some((m) => m.direction === "inbound" && aceita(m.texto));
+}
+
+/**
+ * A ÚLTIMA pergunta sobre o número que teve resposta, e tudo o que veio depois dela.
+ * `null` = ninguém perguntou ou o cliente não respondeu.
+ */
+export function trocaSobreONumero(mensagens: MensagemDaConversa[]) {
+  const i = mensagens.findLastIndex(
+    (m, k) =>
+      m.direction === "outbound" &&
+      PERGUNTOU_DO_NUMERO.test(m.texto) &&
+      mensagens.slice(k + 1).some((r) => r.direction === "inbound"),
+  );
+  if (i < 0) return null;
+  const depois = mensagens.slice(i + 1);
+  return {
+    pergunta: mensagens[i]!.texto,
+    depois,
+    mandouNumero: depois.some((m) => m.direction === "inbound" && TEM_TELEFONE.test(m.texto)),
+  };
 }
 
 function idadeEm(nascimento: string, quando: string): number {
@@ -109,7 +135,6 @@ const IDADES_DITAS = [
 ];
 
 const PERGUNTOU_DA_DATA = /\b(date of birth|dob|born|data de nascimento|fecha de nacimiento)\b/i;
-const NEGOU = /(^|[^\p{L}])(no|not|wrong|isn['’]?t|incorrect|n[aã]o|errad[ao])($|[^\p{L}])/iu;
 const AFIRMOU_A_DATA = /(^|[^\p{L}])(correct|right|correta|correto|certa|certo|correcta|correcto)($|[^\p{L}])/iu;
 
 /**
@@ -120,11 +145,15 @@ function dataConfirmadaDepoisDaIdade(mensagens: MensagemDaConversa[], nascimento
   const ultimaIdade = mensagens.findLastIndex((m) => m.direction === "inbound" && idadesDitas([m], desde).length > 0);
   if (ultimaIdade < 0) return false;
   let perguntou = false;
+  let respondido = false;
   for (const m of mensagens.slice(ultimaIdade + 1)) {
     if (m.direction !== "inbound") {
-      perguntou = PERGUNTOU_DA_DATA.test(m.texto);
+      // Nossa resposta pode sair em vários balões: vale se QUALQUER um perguntou da data.
+      perguntou = (perguntou && !respondido) || PERGUNTOU_DA_DATA.test(m.texto);
+      respondido = false;
       continue;
     }
+    respondido = true;
     if (datasNoTexto(m.texto).has(nascimento)) return true;
     if (perguntou && !NEGOU.test(m.texto) && (CONFIRMOU.test(m.texto) || AFIRMOU_A_DATA.test(m.texto))) return true;
   }
@@ -151,6 +180,8 @@ export function dadosQueFaltam(
     nomeDoTipo?: string;
     idadesDesde?: string;
     hoje?: Date;
+    /** Veredito já apurado fora daqui; ausente = a regra de texto. */
+    telefoneConfirmado?: boolean;
     anterior?: Pick<DadosInformados, "contact_email" | "guardian_full_name">;
   } = {},
 ): string[] {
@@ -201,7 +232,7 @@ export function dadosQueFaltam(
   if (!email || !(email === anterior.contact_email?.toLowerCase() || doCliente.some((m) => m.toLowerCase().includes(email))))
     faltam.push("e-mail");
 
-  if (!telefoneConfirmado(mensagens)) {
+  if (!(opcoes.telefoneConfirmado ?? telefoneConfirmado(mensagens))) {
     faltam.push("confirmação de que este número é o melhor para receber a confirmação (pergunte e espere a resposta)");
   }
   return faltam;
