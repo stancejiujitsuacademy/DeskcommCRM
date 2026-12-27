@@ -211,6 +211,14 @@ describe("trava de dados da aula experimental", () => {
     expect(dois.marcado).toBe(true);
   });
 
+  it("caso real: a mesma data de uma irmã, escrita antes, não confirma a idade que não bate", async () => {
+    const r = await marcar(
+      pai,
+      ctx("Trial - Kids BJJ 7-10", [...comData("10/03/2019"), ["inbound", "Her dob is 10/03/2019"], ["inbound", "Sofia, she is 9, 10/03/2019"]]),
+    );
+    expect(r.faltam?.[0]).toContain("mas o cliente disse 9");
+  });
+
   it("adolescente não entra em aula de adulto", async () => {
     const r = await marcar(
       { ...ADULTO, attendee_date_of_birth: "2013-07-21" },

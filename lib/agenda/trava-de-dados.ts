@@ -108,6 +108,13 @@ const IDADES_DITAS = [
   /\b(?:tem|tiene|com|con|de)\s+(\d{1,2})\s+(?:anos|años)(?![\p{L}])/giu,
 ];
 
+/** A data só está confirmada se o cliente a escreveu de novo DEPOIS de dizer a idade que não bate. */
+function dataRepetidaDepoisDaIdade(mensagens: MensagemDaConversa[], nascimento: string, desde?: string): boolean {
+  const doCliente = mensagens.filter((m) => m.direction === "inbound");
+  const ultimaIdade = doCliente.findLastIndex((m) => idadesDitas([m], desde).length > 0);
+  return ultimaIdade >= 0 && doCliente.slice(ultimaIdade + 1).some((m) => datasNoTexto(m.texto).has(nascimento));
+}
+
 /** Idades que o cliente escreveu depois de `desde` (a última marcação, que já as consumiu). */
 export function idadesDitas(mensagens: MensagemDaConversa[], desde?: string): number[] {
   return mensagens
@@ -140,8 +147,7 @@ export function dadosQueFaltam(
 
   const nasc = dados.attendee_date_of_birth;
   const pedirData = `data de nascimento ${quem} (dia, mês e ano)`;
-  const escrita = nasc ? doCliente.filter((m) => datasNoTexto(m).has(nasc)).length : 0;
-  if (!nasc || escrita === 0) {
+  if (!nasc || !doCliente.some((m) => datasNoTexto(m).has(nasc))) {
     faltam.push(pedirData);
   } else {
     const idade = idadeEm(nasc, inicioDaAula);
@@ -159,7 +165,7 @@ export function dadosQueFaltam(
       );
     } else if (!infantil && idade < IDADE_MINIMA_ADULTO) {
       faltam.push(`turma certa: ${idade} anos é idade de turma infantil, não desta aula`);
-    } else if (ditas.length > 0 && !ditas.includes(idade) && !ditas.includes(hoje) && escrita < 2) {
+    } else if (ditas.length > 0 && !ditas.includes(idade) && !ditas.includes(hoje) && !dataRepetidaDepoisDaIdade(mensagens, nasc, opcoes.idadesDesde)) {
       // Escrever a mesma data uma segunda vez é a confirmação: sem isso a conversa travaria para sempre.
       faltam.push(
         `confirmação da data de nascimento: ela dá ${hoje} anos, mas o cliente disse ${ditas.join(" e ")}; ` +
