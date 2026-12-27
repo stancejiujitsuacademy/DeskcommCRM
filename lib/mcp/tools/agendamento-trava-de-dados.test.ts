@@ -15,7 +15,7 @@ import { crmBookAppointment } from "./agendamento";
 
 type Msg = ["inbound" | "outbound", string];
 
-function ctx(nomeDoTipo: string, msgs: Msg[], { ator = "ai_agent", conversa = true, erro = false } = {}) {
+function ctx(nomeDoTipo: string, msgs: Msg[], { ator = "ai_agent", conversa = true, erro = false, nota = "" } = {}) {
   return {
     supabase: {
       from: (tabela: string) => {
@@ -23,8 +23,12 @@ function ctx(nomeDoTipo: string, msgs: Msg[], { ator = "ai_agent", conversa = tr
         q.select = () => q;
         q.eq = () => q;
         q.order = () => q;
+        q.like = () => q;
         q.maybeSingle = async () => ({ data: { id: "tipo-1", name: nomeDoTipo }, error: null });
         q.limit = async () => {
+          if (tabela === "calendar_appointments" && nota) {
+            return { data: [{ notes: nota, created_at: "2026-12-26T00:00:00Z" }], error: null };
+          }
           if (tabela !== "messages") return { data: [], error: null };
           if (erro) return { data: null, error: { message: "x" } };
           // o banco devolve da mais nova para a mais antiga
@@ -155,6 +159,64 @@ describe("trava de dados da aula experimental", () => {
     expect((await marcar(BASE, ctx("Reunião", []))).marcado).toBe(true);
     vi.stubEnv("TRAVA_DADOS_EXPERIMENTAL", "");
     expect((await marcar(BASE, ctx("Trial - Adults Gi", []))).marcado).toBe(true);
+  });
+
+  const NOTA = "Dados escritos pelo cliente no chat:\nAluno: Laura Pascal\nNascimento: 2018-05-14\nResponsável: Ana Pascal\nE-mail: teste@teste.com\nTelefone confirmado: sim";
+
+  it("reaproveita responsável e e-mail da marcação anterior, mesmo sem o modelo mandar", async () => {
+    const { contact_email: _e, ...semEmail } = CRIANCA;
+    const r = await marcar(
+      { ...semEmail, guardian_full_name: "Sam Contact" },
+      ctx("Trial - Kids BJJ 7-10", [PERGUNTA, ["inbound", "Pedro Pascal 10/03/2019"], ["inbound", "yes"]], { nota: NOTA }),
+    );
+    expect(r.marcado).toBe(true);
+    const notas = deps.marcar.mock.calls[0]![2].notes;
+    expect(notas).toContain("Responsável: Ana Pascal");
+    expect(notas).toContain("E-mail: teste@teste.com");
+  });
+
+  it("um nome novo escrito pelo cliente vale mais que o anterior", async () => {
+    await marcar(
+      { ...CRIANCA, guardian_full_name: "Carlos Pascal" },
+      ctx("Trial - Kids BJJ 7-10", [...filho, ["inbound", "Carlos Pascal"]], { nota: NOTA }),
+    );
+    expect(deps.marcar.mock.calls[0]![2].notes).toContain("Responsável: Carlos Pascal");
+  });
+
+  const comData = (data: string, ...extra: string[]): Msg[] => [
+    PERGUNTA,
+    ["inbound", `Pedro Pascal, Ana Pascal, teste@teste.com, ${data}`],
+    ["inbound", "yes"],
+    ...extra.map((t): Msg => ["inbound", t]),
+  ];
+  const pai = { ...CRIANCA, guardian_full_name: "Ana Pascal" };
+
+  it("data do pai no lugar da criança é apontada", async () => {
+    const r = await marcar({ ...pai, attendee_date_of_birth: "1988-03-10" }, ctx("Trial - Kids BJJ 7-10", comData("10/03/1988")));
+    expect(r.faltam?.[0]).toContain("adulto de 38 anos");
+  });
+
+  it("idade fora da turma NÃO marca, mesmo repetindo a data", async () => {
+    const r = await marcar(
+      { ...pai, attendee_date_of_birth: "2014-03-10" },
+      ctx("Trial - Kids BJJ 7-10", comData("10/03/2014", "10/03/2014")),
+    );
+    expect(r.faltam?.[0]).toContain("esta turma é de 7 a 10");
+  });
+
+  it("idade dita que não bate com a data pede confirmação, e a data repetida libera", async () => {
+    const um = await marcar(pai, ctx("Trial - Kids BJJ 7-10", comData("10/03/2019", "he is 9")));
+    expect(um.faltam?.[0]).toContain("mas o cliente disse 9");
+    const dois = await marcar(pai, ctx("Trial - Kids BJJ 7-10", comData("10/03/2019", "he is 9", "10/03/2019")));
+    expect(dois.marcado).toBe(true);
+  });
+
+  it("adolescente não entra em aula de adulto", async () => {
+    const r = await marcar(
+      { ...ADULTO, attendee_date_of_birth: "2013-07-21" },
+      ctx("Trial - Adults Gi", [PERGUNTA, ["inbound", "Maria Silva 21/07/2013 maria@x.com"], ["inbound", "yes"]]),
+    );
+    expect(r.faltam?.[0]).toContain("turma infantil");
   });
 
   it("lê os formatos de data mais comuns", () => {

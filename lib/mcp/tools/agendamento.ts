@@ -32,6 +32,8 @@ import {
   dadosQueFaltam,
   ehTipoInfantil,
   travaValeParaOTipo,
+  CABECALHO_DOS_DADOS,
+  dadosDeMarcacaoAnterior,
   type DadosInformados,
   type MensagemDaConversa,
 } from "@/lib/agenda/trava-de-dados";
@@ -878,8 +880,8 @@ const marcarShape = {
   expected_service_revision: z.number().int().positive().optional().describe("Revisão que voltou da consulta de serviço."),
   attendee_full_name: z.string().trim().max(120).optional().describe("Aula experimental: nome completo de quem treina, escrito pelo cliente."),
   attendee_date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Nascimento, YYYY-MM-DD."),
-  contact_email: z.string().trim().max(320).optional().describe("E-mail escrito pelo cliente."),
-  guardian_full_name: z.string().trim().max(120).optional().describe("Aula infantil: nome completo do responsável."),
+  contact_email: z.string().trim().max(320).optional().describe("E-mail, se novo."),
+  guardian_full_name: z.string().trim().max(120).optional().describe("Responsável, se novo."),
   title: z.string().min(1).max(200).optional(),
   notes: z
     .string()
@@ -954,10 +956,12 @@ export const crmBookAppointment: McpToolDefinition<typeof marcarShape> = {
         };
       }
       let dadosConferidos: string | null = null;
+      let atendido = input.attendee_full_name;
       if (ctx.actor.type === "ai_agent" && travaValeParaOTipo(tipo.nome)) {
-        const recusa = await conferirDados(ctx, tipo.nome, input);
+        const { recusa, dados } = await conferirDados(ctx, tipo.nome, input);
         if (recusa) return recusa;
-        dadosConferidos = resumoDosDados(input);
+        dadosConferidos = resumoDosDados(dados);
+        atendido = dados.attendee_full_name;
       }
       // Sem space_id e o serviço tem lugar (e está habilitado): escolhe uma sala livre.
       // Não grava se nenhuma estiver livre. Só lê `lerServico` quando o tipo é
@@ -1014,7 +1018,7 @@ export const crmBookAppointment: McpToolDefinition<typeof marcarShape> = {
             : {}),
           ...(input.guest_email !== undefined ? { guest_email: input.guest_email } : {}),
           ...(dadosConferidos
-            ? { participant_name: input.attendee_full_name }
+            ? { participant_name: atendido }
             : {
                 ...(input.participant_name !== undefined ? { participant_name: input.participant_name } : {}),
                 ...(input.participants !== undefined ? { participants: input.participants } : {}),
@@ -1080,24 +1084,38 @@ export const crmBookAppointment: McpToolDefinition<typeof marcarShape> = {
     }),
 };
 
-/** Recusa de negócio da trava de dados; `null` = pode marcar. Sem como conferir, recusa. */
+/** Responsável e e-mail da última marcação que a trava aprovou para este contato. */
+async function marcacaoAnterior(ctx: McpContext, contactId: string) {
+  const { data } = await ctx.supabase
+    .from("calendar_appointments")
+    .select("notes, created_at")
+    .eq("organization_id", ctx.organizationId)
+    .eq("contact_id", contactId)
+    .like("notes", `${CABECALHO_DOS_DADOS}%`)
+    .order("created_at", { ascending: false })
+    .limit(1);
+  const ultima = data?.[0] as { notes?: string; created_at?: string } | undefined;
+  return { dados: dadosDeMarcacaoAnterior(ultima?.notes ?? ""), em: ultima?.created_at };
+}
+
+/** Confere a trava e completa o que já se sabe; `recusa: null` = pode marcar. Sem como conferir, recusa. */
 async function conferirDados(
   ctx: McpContext,
   nomeDoTipo: string,
-  input: DadosInformados & { starts_at: string; participants?: string[] },
+  input: DadosInformados & { starts_at: string; contact_id: string; participants?: string[] },
 ) {
   if (input.participants !== undefined && input.participants.length > 1) {
-    return {
+    return { dados: input, recusa: {
       marcado: false,
       motivo: "uma_pessoa_por_vez",
       mensagem: "NADA foi marcado. Aula experimental é marcada uma pessoa por vez, com os dados de cada uma.",
-    };
+    } };
   }
   let mensagens: MensagemDaConversa[] = [];
   if (ctx.conversaDoTurno) {
     const { data, error } = await ctx.supabase
       .from("messages")
-      .select("direction, body, media_derived_text")
+      .select("direction, body, media_derived_text, sent_at")
       .eq("organization_id", ctx.organizationId)
       .eq("conversation_id", ctx.conversaDoTurno)
       .order("sent_at", { ascending: false })
@@ -1106,12 +1124,27 @@ async function conferirDados(
       mensagens = (data ?? []).reverse().map((m: Record<string, unknown>) => ({
         direction: String(m.direction),
         texto: [m.body, m.media_derived_text].filter(Boolean).join("\n"),
+        ...(m.sent_at ? { em: String(m.sent_at) } : {}),
       }));
     }
   }
-  const faltam = dadosQueFaltam(input, mensagens, ehTipoInfantil(nomeDoTipo), input.starts_at);
-  if (faltam.length === 0) return null;
-  return {
+  // O contato é o da conversa: o que o modelo mandar não escolhe de quem reaproveitar.
+  const anterior = await marcacaoAnterior(ctx, ctx.contatoDoTurno ?? input.contact_id);
+  const infantil = ehTipoInfantil(nomeDoTipo);
+  const dados = {
+    ...input,
+    contact_email: escritoOuAnterior(input.contact_email, anterior.dados.contact_email, mensagens),
+    ...(infantil
+      ? { guardian_full_name: escritoOuAnterior(input.guardian_full_name, anterior.dados.guardian_full_name, mensagens) }
+      : {}),
+  };
+  const faltam = dadosQueFaltam(dados, mensagens, infantil, input.starts_at, {
+    nomeDoTipo,
+    ...(anterior.em ? { idadesDesde: anterior.em } : {}),
+    anterior: anterior.dados,
+  });
+  if (faltam.length === 0) return { dados, recusa: null };
+  return { dados, recusa: {
     marcado: false,
     motivo: "dados_obrigatorios_em_falta",
     faltam,
@@ -1121,13 +1154,20 @@ async function conferirDados(
       "Peça ao cliente SÓ o que falta, em uma mensagem curta e no idioma dele: " +
       `${faltam.join("; ")}. Não diga que está marcado. Quando ele responder, chame a marcação de novo ` +
       "preenchendo attendee_full_name, attendee_date_of_birth, contact_email" +
-      (ehTipoInfantil(nomeDoTipo) ? " e guardian_full_name." : "."),
-  };
+      (infantil ? " e guardian_full_name." : "."),
+  } };
+}
+
+/** O que o cliente escreveu agora vale; o que o modelo trouxe sem ele escrever cede ao já informado. */
+function escritoOuAnterior(novo: string | undefined, antigo: string | undefined, mensagens: MensagemDaConversa[]) {
+  const n = novo?.trim().toLowerCase();
+  const escrito = !!n && mensagens.some((m) => m.direction === "inbound" && m.texto.toLowerCase().includes(n));
+  return escrito || !antigo ? novo : antigo;
 }
 
 function resumoDosDados(d: DadosInformados): string {
   return [
-    "Dados escritos pelo cliente no chat:",
+    CABECALHO_DOS_DADOS,
     `Aluno: ${d.attendee_full_name}`,
     `Nascimento: ${d.attendee_date_of_birth}`,
     ...(d.guardian_full_name ? [`Responsável: ${d.guardian_full_name}`] : []),

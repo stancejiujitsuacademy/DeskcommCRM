@@ -7,6 +7,8 @@
  * Desligada por padrão. Liga com TRAVA_DADOS_EXPERIMENTAL=<começo do nome do tipo
  * de atendimento> (ex.: "Trial"), ou "*" para todos os tipos.
  */
+export const CABECALHO_DOS_DADOS = "Dados escritos pelo cliente no chat:";
+
 export type DadosInformados = {
   attendee_full_name?: string;
   attendee_date_of_birth?: string;
@@ -14,7 +16,10 @@ export type DadosInformados = {
   guardian_full_name?: string;
 };
 
-export type MensagemDaConversa = { direction: string; texto: string };
+export type MensagemDaConversa = { direction: string; texto: string; em?: string };
+
+/** Idade mínima numa aula que não é infantil (as turmas infantis da casa vão até 15). */
+const IDADE_MINIMA_ADULTO = 16;
 
 export function travaValeParaOTipo(nomeDoTipo: string, regra = process.env.TRAVA_DADOS_EXPERIMENTAL): boolean {
   const r = regra?.trim().toLowerCase();
@@ -90,6 +95,26 @@ function idadeEm(nascimento: string, quando: string): number {
   return q.getUTCFullYear() - n.getUTCFullYear() - (antesDoAniversario ? 1 : 0);
 }
 
+/** Faixa de idade escrita no nome do tipo, ex.: "Trial - Kids BJJ 7-10". */
+export function faixaDeIdade(nomeDoTipo: string): [number, number] | null {
+  const m = nomeDoTipo.match(/(?<!\d)(\d{1,2})\s*[-–]\s*(\d{1,2})(?!\d)/);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+const IDADES_DITAS = [
+  /\b(?:he|she)(?:['’]s|\s+is)\s+(\d{1,2})(?![\d:/.]|\s*(?:st|nd|rd|th|am|pm)\b)/gi,
+  /(?<![\d/.-])(\d{1,2})\s*(?:years?[\s-]*old|yrs?[\s-]*old|y\/?o\b)/gi,
+  /\baged\s+(\d{1,2})(?!\d)/gi,
+  /\b(?:tem|tiene|com|con|de)\s+(\d{1,2})\s+(?:anos|años)(?![\p{L}])/giu,
+];
+
+/** Idades que o cliente escreveu depois de `desde` (a última marcação, que já as consumiu). */
+export function idadesDitas(mensagens: MensagemDaConversa[], desde?: string): number[] {
+  return mensagens
+    .filter((m) => m.direction === "inbound" && (!desde || !m.em || Date.parse(m.em) > Date.parse(desde)))
+    .flatMap((m) => IDADES_DITAS.flatMap((re) => [...m.texto.matchAll(re)].map((x) => Number(x[1]))));
+}
+
 /**
  * O que ainda falta. Lista vazia = pode marcar.
  * `mensagens` em ordem cronológica.
@@ -99,32 +124,70 @@ export function dadosQueFaltam(
   mensagens: MensagemDaConversa[],
   infantil: boolean,
   inicioDaAula: string,
+  opcoes: {
+    nomeDoTipo?: string;
+    idadesDesde?: string;
+    hoje?: Date;
+    anterior?: Pick<DadosInformados, "contact_email" | "guardian_full_name">;
+  } = {},
 ): string[] {
   const doCliente = mensagens.filter((m) => m.direction === "inbound").map((m) => m.texto);
   const faltam: string[] = [];
+  const anterior = opcoes.anterior ?? {};
   const quem = infantil ? "da criança" : "de quem vai treinar";
 
   if (!nomeFoiEscrito(dados.attendee_full_name, doCliente)) faltam.push(`nome completo ${quem}`);
 
   const nasc = dados.attendee_date_of_birth;
-  const nascOk =
-    !!nasc &&
-    doCliente.some((m) => datasNoTexto(m).has(nasc)) &&
-    idadeEm(nasc, inicioDaAula) >= 0 &&
-    (!infantil || idadeEm(nasc, inicioDaAula) < 18);
-  if (!nascOk) faltam.push(`data de nascimento ${quem} (dia, mês e ano)`);
+  const pedirData = `data de nascimento ${quem} (dia, mês e ano)`;
+  const escrita = nasc ? doCliente.filter((m) => datasNoTexto(m).has(nasc)).length : 0;
+  if (!nasc || escrita === 0) {
+    faltam.push(pedirData);
+  } else {
+    const idade = idadeEm(nasc, inicioDaAula);
+    const faixa = faixaDeIdade(opcoes.nomeDoTipo ?? "");
+    const ditas = idadesDitas(mensagens, opcoes.idadesDesde);
+    const hoje = idadeEm(nasc, (opcoes.hoje ?? new Date()).toISOString());
+    if (idade < 0) {
+      faltam.push(pedirData);
+    } else if (infantil && idade >= 18) {
+      faltam.push(`${pedirData}: a data recebida é de um adulto de ${idade} anos, talvez a do responsável; peça a da criança`);
+    } else if (faixa && (idade < faixa[0] || idade > faixa[1])) {
+      faltam.push(
+        `data certa ou turma certa: na aula a idade seria ${idade} e esta turma é de ${faixa[0]} a ${faixa[1]} anos; ` +
+          "confirme a data e, se estiver certa, ofereça a turma dessa idade",
+      );
+    } else if (!infantil && idade < IDADE_MINIMA_ADULTO) {
+      faltam.push(`turma certa: ${idade} anos é idade de turma infantil, não desta aula`);
+    } else if (ditas.length > 0 && !ditas.includes(idade) && !ditas.includes(hoje) && escrita < 2) {
+      // Escrever a mesma data uma segunda vez é a confirmação: sem isso a conversa travaria para sempre.
+      faltam.push(
+        `confirmação da data de nascimento: ela dá ${hoje} anos, mas o cliente disse ${ditas.join(" e ")}; ` +
+          "diga isso a ele e, se a data estiver certa, peça que a escreva de novo",
+      );
+    }
+  }
 
   if (infantil) {
     const g = dados.guardian_full_name;
     const mesmoNome = palavras(g ?? "").join(" ") === palavras(dados.attendee_full_name ?? "").join(" ");
-    if (mesmoNome || !nomeFoiEscrito(g, doCliente)) faltam.push("nome completo do pai, mãe ou responsável");
+    const jaInformado = !!g && g === anterior.guardian_full_name;
+    if (mesmoNome || !(jaInformado || nomeFoiEscrito(g, doCliente))) faltam.push("nome completo do pai, mãe ou responsável");
   }
 
   const email = dados.contact_email?.trim().toLowerCase();
-  if (!email || !doCliente.some((m) => m.toLowerCase().includes(email))) faltam.push("e-mail");
+  if (!email || !(email === anterior.contact_email?.toLowerCase() || doCliente.some((m) => m.toLowerCase().includes(email))))
+    faltam.push("e-mail");
 
   if (!telefoneConfirmado(mensagens)) {
     faltam.push("confirmação de que este número é o melhor para receber a confirmação (pergunte e espere a resposta)");
   }
   return faltam;
+}
+
+/** O que o cliente já informou numa marcação anterior deste contato, lido da nota que a trava grava. */
+export function dadosDeMarcacaoAnterior(nota: string): Pick<DadosInformados, "contact_email" | "guardian_full_name"> {
+  if (!nota.startsWith(CABECALHO_DOS_DADOS)) return {};
+  const linha = (rotulo: string) => nota.match(new RegExp(`^${rotulo}: (.+)$`, "m"))?.[1]?.trim();
+  return { guardian_full_name: linha("Responsável"), contact_email: linha("E-mail") };
 }
