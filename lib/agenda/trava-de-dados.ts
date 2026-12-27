@@ -108,11 +108,27 @@ const IDADES_DITAS = [
   /\b(?:tem|tiene|com|con|de)\s+(\d{1,2})\s+(?:anos|años)(?![\p{L}])/giu,
 ];
 
-/** A data só está confirmada se o cliente a escreveu de novo DEPOIS de dizer a idade que não bate. */
-function dataRepetidaDepoisDaIdade(mensagens: MensagemDaConversa[], nascimento: string, desde?: string): boolean {
-  const doCliente = mensagens.filter((m) => m.direction === "inbound");
-  const ultimaIdade = doCliente.findLastIndex((m) => idadesDitas([m], desde).length > 0);
-  return ultimaIdade >= 0 && doCliente.slice(ultimaIdade + 1).some((m) => datasNoTexto(m.texto).has(nascimento));
+const PERGUNTOU_DA_DATA = /\b(date of birth|dob|born|data de nascimento|fecha de nacimiento)\b/i;
+const NEGOU = /(^|[^\p{L}])(no|not|wrong|isn['’]?t|incorrect|n[aã]o|errad[ao])($|[^\p{L}])/iu;
+const AFIRMOU_A_DATA = /(^|[^\p{L}])(correct|right|correta|correto|certa|certo|correcta|correcto)($|[^\p{L}])/iu;
+
+/**
+ * Confirmada quando, DEPOIS de dizer a idade que não bate, o cliente escreve a data de novo,
+ * ou responde que sim a uma mensagem nossa que perguntou da data de nascimento.
+ */
+function dataConfirmadaDepoisDaIdade(mensagens: MensagemDaConversa[], nascimento: string, desde?: string): boolean {
+  const ultimaIdade = mensagens.findLastIndex((m) => m.direction === "inbound" && idadesDitas([m], desde).length > 0);
+  if (ultimaIdade < 0) return false;
+  let perguntou = false;
+  for (const m of mensagens.slice(ultimaIdade + 1)) {
+    if (m.direction !== "inbound") {
+      perguntou = PERGUNTOU_DA_DATA.test(m.texto);
+      continue;
+    }
+    if (datasNoTexto(m.texto).has(nascimento)) return true;
+    if (perguntou && !NEGOU.test(m.texto) && (CONFIRMOU.test(m.texto) || AFIRMOU_A_DATA.test(m.texto))) return true;
+  }
+  return false;
 }
 
 /** Idades que o cliente escreveu depois de `desde` (a última marcação, que já as consumiu). */
@@ -165,11 +181,11 @@ export function dadosQueFaltam(
       );
     } else if (!infantil && idade < IDADE_MINIMA_ADULTO) {
       faltam.push(`turma certa: ${idade} anos é idade de turma infantil, não desta aula`);
-    } else if (ditas.length > 0 && !ditas.includes(idade) && !ditas.includes(hoje) && !dataRepetidaDepoisDaIdade(mensagens, nasc, opcoes.idadesDesde)) {
+    } else if (ditas.length > 0 && !ditas.includes(idade) && !ditas.includes(hoje) && !dataConfirmadaDepoisDaIdade(mensagens, nasc, opcoes.idadesDesde)) {
       // Escrever a mesma data uma segunda vez é a confirmação: sem isso a conversa travaria para sempre.
       faltam.push(
         `confirmação da data de nascimento: ela dá ${hoje} anos, mas o cliente disse ${ditas.join(" e ")}; ` +
-          "diga isso a ele e, se a data estiver certa, peça que a escreva de novo",
+          "diga isso a ele e pergunte se a data de nascimento está certa (date of birth)",
       );
     }
   }

@@ -219,6 +219,20 @@ describe("trava de dados da aula experimental", () => {
     expect(r.faltam?.[0]).toContain("mas o cliente disse 9");
   });
 
+  it("caso real: 'a data está correta' depois da pergunta confirma; 'não está' não confirma", async () => {
+    const pergunta = (resposta: string): Msg[] => [
+      ...comData("10/03/2019", "she is 9"),
+      ["outbound", "The date of birth given makes her 7, but you mentioned 9. Could you double-check her date of birth?"],
+      ["inbound", resposta],
+    ];
+    for (const sim of ["Her date of birth is correct", "Yes", "that's right"]) {
+      expect((await marcar(pai, ctx("Trial - Kids BJJ 7-10", pergunta(sim)))).marcado, sim).toBe(true);
+    }
+    for (const nao of ["No, it is not correct", "Sorry, that is wrong"]) {
+      expect((await marcar(pai, ctx("Trial - Kids BJJ 7-10", pergunta(nao)))).marcado, nao).toBe(false);
+    }
+  });
+
   it("adolescente não entra em aula de adulto", async () => {
     const r = await marcar(
       { ...ADULTO, attendee_date_of_birth: "2013-07-21" },
