@@ -1,6 +1,7 @@
 import type { EventRow, HandlerResult } from '@/lib/event-log/dispatcher';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { AvisoDb, PacingDoAviso, TransporteDoAviso } from './aviso-ao-suporte';
+import type { ModeloDoAviso } from './modelo-do-aviso';
 import { primeiroNome } from './texto-do-aviso';
 import { traduzir } from '@/lib/i18n/dicionario';
 import { normalizarIdioma, type Idioma } from '@/lib/i18n/idiomas';
@@ -32,7 +33,7 @@ export interface ContextoAvisoHandoff {
 }
 export interface AvisoHandoffDeps {
   db: Pick<AvisoDb, 'carregaConfig' | 'carregaCanal' | 'contatoAnonimizado' |
-    'destinoEhDaPropriaOrganizacao' | 'registraJidDoAviso' | 'nomeDoContato'>;
+    'destinoEhDaPropriaOrganizacao' | 'registraJidDoAviso' | 'nomeDoContato' | 'carregaModeloDoAviso'>;
   transporte: TransporteDoAviso;
   pacing: PacingDoAviso;
   clock(): Date;
@@ -151,7 +152,22 @@ export async function aplicaAvisoHandoff(deps: AvisoHandoffDeps, row: EventRow):
   const config = await deps.db.carregaConfig(row.organization_id);
   if (!config?.ligado || !config.channel_session_id || !config.telefone_destino) return cancelar('aviso_desligado');
   const canal = await deps.db.carregaCanal(row.organization_id, config.channel_session_id);
-  if (!canal || canal.archived_at || canal.desativado || !canal.aceitaMensagemLivre) return cancelar('canal_indisponivel');
+  if (!canal || canal.archived_at || canal.desativado) return cancelar('canal_indisponivel');
+  // Conexão que só manda modelo (número oficial): a transferência vai dentro do
+  // modelo aprovado que a configuração escolheu — o mesmo do aviso de caso.
+  let modelo: ModeloDoAviso | null = null;
+  if (!canal.aceitaMensagemLivre) {
+    if (config.modelo_id && deps.db.carregaModeloDoAviso) {
+      const avaliacao = await deps.db.carregaModeloDoAviso(
+        row.organization_id, config.channel_session_id, config.modelo_id);
+      // Leitura que falhou não é modelo que não serve: adia, não cancela.
+      if (!avaliacao.ok && avaliacao.motivo === 'indeterminado') {
+        return resposta('retry', 'modelo_nao_conferido', new Date(agora.getTime() + 300_000));
+      }
+      modelo = avaliacao.ok ? avaliacao.modelo : null;
+    }
+    if (!modelo) return cancelar('canal_indisponivel');
+  }
   if (canal.status !== 'WORKING') return resposta('retry', 'canal_desconectado', new Date(agora.getTime() + 300_000));
   if (await deps.db.destinoEhDaPropriaOrganizacao(row.organization_id, config.telefone_destino)) return cancelar('destino_circular');
   if (!(await deps.transporte.configurado(row.organization_id, canal))) return cancelar('canal_sem_chave');
@@ -167,7 +183,8 @@ export async function aplicaAvisoHandoff(deps: AvisoHandoffDeps, row: EventRow):
   ]);
   if (!transferencias) return cancelar('desligado_em_transferencias');
   if (!configAtual?.ligado || configAtual.channel_session_id !== config.channel_session_id ||
-      configAtual.telefone_destino !== config.telefone_destino) return cancelar('configuracao_alterada');
+      configAtual.telefone_destino !== config.telefone_destino ||
+      configAtual.modelo_id !== config.modelo_id) return cancelar('configuracao_alterada');
   if (!contextoAtual?.emHandoff || contextoAtual.episodio !== row.id) return cancelar('episodio_encerrado');
   const nome = comNome ? await deps.db.nomeDoContato(row.organization_id, contextoAtual.contactId) : undefined;
   const textoFinal = textoDoAvisoHandoff(deps.urlPublica, conversa, {
@@ -178,7 +195,9 @@ export async function aplicaAvisoHandoff(deps: AvisoHandoffDeps, row: EventRow):
   // Depois daqui NENHUMA falha autoriza outra chamada ao transporte.
   let resultado: EstadoEnvioHandoff;
   try {
-    const envio = await deps.transporte.envia(row.organization_id, canal, destino, textoFinal);
+    const envio = modelo
+      ? await deps.transporte.envia(row.organization_id, canal, destino, textoFinal, { modelo })
+      : await deps.transporte.envia(row.organization_id, canal, destino, textoFinal);
     resultado = { estado: envio.externalId ? 'enviado' : 'incerto', em: agora.toISOString(),
       motivo: envio.externalId ? 'aceito_pelo_canal' : 'sem_recibo_do_canal' };
   } catch {

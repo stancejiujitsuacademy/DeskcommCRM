@@ -53,15 +53,21 @@ function iso(ano: number, mes: number, dia: number): string | null {
   return d.toISOString().slice(0, 10);
 }
 
-/** Todas as datas que o texto pode significar (dia/mês e mês/dia). */
-export function datasNoTexto(texto: string): Set<string> {
+/** `05/03` é 5 de março (Reino Unido, Europa, Brasil); `mes-dia` para os EUA. */
+const mesVemPrimeiro = () => process.env.TRAVA_DADOS_ORDEM_DA_DATA?.trim().toLowerCase() === "mes-dia";
+
+/**
+ * As datas escritas no texto. Data só com números segue a ordem configurada; a outra
+ * ordem vale apenas quando a configurada não forma data (ex.: 03/25/2016).
+ */
+export function datasNoTexto(texto: string, mesPrimeiro = mesVemPrimeiro()): Set<string> {
   const t = texto.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
   const achadas = new Set<string>();
   const add = (v: string | null) => v && achadas.add(v);
   for (const m of t.matchAll(/(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)/g)) add(iso(+m[1]!, +m[2]!, +m[3]!));
   for (const m of t.matchAll(/(?<!\d)(\d{1,2})\s*[/.\- ]\s*(\d{1,2})\s*[/.\- ]\s*(\d{4}|\d{2})(?!\d)/g)) {
-    add(iso(+m[3]!, +m[2]!, +m[1]!));
-    add(iso(+m[3]!, +m[1]!, +m[2]!));
+    const [dia, mesNumero] = mesPrimeiro ? [+m[2]!, +m[1]!] : [+m[1]!, +m[2]!];
+    add(iso(+m[3]!, mesNumero, dia) ?? iso(+m[3]!, dia, mesNumero));
   }
   const mes = (s: string) => MESES[s.slice(0, 3)];
   for (const m of t.matchAll(/(?<!\d)(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+|de\s+)?([a-z]{3,}),?\s+(?:de\s+)?(\d{4})/g)) {
@@ -195,7 +201,10 @@ export function dadosQueFaltam(
   const nasc = dados.attendee_date_of_birth;
   const pedirData = `data de nascimento ${quem} (dia, mês e ano)`;
   if (!nasc || !doCliente.some((m) => datasNoTexto(m).has(nasc))) {
-    faltam.push(pedirData);
+    // O cliente escreveu a data, mas quem marca a leu na ordem trocada: dizer a ordem evita laço.
+    const trocada = !!nasc && doCliente.some((m) => datasNoTexto(m, !mesVemPrimeiro()).has(nasc));
+    const ordem = mesVemPrimeiro() ? "mês/dia/ano" : "dia/mês/ano";
+    faltam.push(trocada ? `${pedirData}: o cliente escreveu em ${ordem}; grave nessa ordem` : pedirData);
   } else {
     const idade = idadeEm(nasc, inicioDaAula);
     const faixa = faixaDeIdade(opcoes.nomeDoTipo ?? "");

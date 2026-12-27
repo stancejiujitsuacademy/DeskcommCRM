@@ -233,12 +233,56 @@ describe("trava de dados da aula experimental", () => {
     }
   });
 
+  it("replay do teste real de 27/12: pergunta a data, o pai diz que está correta, marca", async () => {
+    const nota = "Dados escritos pelo cliente no chat:\nAluno: Sofia Mendes\nResponsável: Carlos Mendes\nE-mail: laura.teste@example.com\nTelefone confirmado: sim";
+    const conversa: Msg[] = [
+      ["outbound", "Is this the best number for your confirmation?"],
+      ["inbound", "Her dob is 14-05-2018\nMy email is laura.teste@example.com and yes that is my number"],
+      ["inbound", "Please book my daughter Julia Maria Mendes for the bjj class on Thursday 7. She is 7, date of birth 14/05/2018"],
+      ["outbound", "Julia's date of birth given is 14/05/2018, which makes her 8 years old, but you mentioned she is 7. Could you please double-check her date of birth for me?"],
+    ];
+    const julia = { ...BASE, starts_at: "2027-01-07T17:15:00.000Z", attendee_full_name: "Julia Maria Mendes", attendee_date_of_birth: "2018-05-14" };
+    const antes = await marcar(julia, ctx("Trial - Kids BJJ 7-10", conversa, { nota }));
+    expect(antes.marcado).toBe(false);
+    const depois = await marcar(julia, ctx("Trial - Kids BJJ 7-10", [...conversa, ["inbound", "Her date of birth is correct"]], { nota }));
+    expect(depois.faltam).toBeUndefined();
+    expect(depois.marcado).toBe(true);
+    const emBaloes = await marcar(
+      julia,
+      ctx("Trial - Kids BJJ 7-10", [...conversa, ["outbound", "Thanks!"], ["inbound", "Yes"]], { nota }),
+    );
+    expect(emBaloes.marcado).toBe(true);
+  });
+
   it("adolescente não entra em aula de adulto", async () => {
     const r = await marcar(
       { ...ADULTO, attendee_date_of_birth: "2013-07-21" },
       ctx("Trial - Adults Gi", [PERGUNTA, ["inbound", "Maria Silva 21/07/2013 maria@x.com"], ["inbound", "yes"]]),
     );
     expect(r.faltam?.[0]).toContain("turma infantil");
+  });
+
+  it("data que vale nas duas ordens é lida como dia/mês", () => {
+    expect([...datasNoTexto("05/03/2016")]).toEqual(["2016-03-05"]);
+  });
+
+  it("com a ordem americana configurada, lê mês/dia", () => {
+    vi.stubEnv("TRAVA_DADOS_ORDEM_DA_DATA", "mes-dia");
+    expect([...datasNoTexto("05/03/2016")]).toEqual(["2016-05-03"]);
+  });
+
+  it("data que só faz sentido numa ordem é aceita nela", () => {
+    expect([...datasNoTexto("03/25/2016")]).toEqual(["2016-03-25"]);
+    vi.stubEnv("TRAVA_DADOS_ORDEM_DA_DATA", "mes-dia");
+    expect([...datasNoTexto("25/03/2016")]).toEqual(["2016-03-25"]);
+  });
+
+  it("recusa a data gravada na ordem trocada e diz qual é a ordem", async () => {
+    const r = await marcar(
+      { ...ADULTO, attendee_date_of_birth: "1990-03-05" },
+      ctx("Trial - Adults Gi", [PERGUNTA, ["inbound", "Maria Silva 03/05/1990 maria@x.com"], ["inbound", "yes"]]),
+    );
+    expect(r.faltam?.[0]).toContain("dia/mês/ano");
   });
 
   it("lê os formatos de data mais comuns", () => {

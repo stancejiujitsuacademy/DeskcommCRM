@@ -323,3 +323,56 @@ test('aviso e recibo seguem o idioma da organização (es) sem alterar pt-BR', a
   assert.match(enviado, /^Una conversación necesita atención de una persona del equipo\./);
   assert.match(f.admin.linhas.agent_inbox_items[0]!.body, /Aviso al equipo \(.+\): aceptado por el canal de WhatsApp\./);
 });
+
+// Número oficial: fora da janela de 24 h só modelo aprovado. A transferência usa
+// o mesmo modelo de uma variável que o aviso de caso já usa (`modelo_id`).
+const MODELO = { id: 'modelo-1', name: 'team_alert', language: 'en', chave: '1', corpo: 'Alert: {{1}} Thanks.' };
+function oficial() {
+  const f = fixture();
+  f.canal.aceitaMensagemLivre = false;
+  f.config.modelo_id = MODELO.id;
+  f.deps.db.carregaModeloDoAviso = async (org, canal, id) => {
+    assert.equal(org, ORG); assert.equal(canal, CHANNEL); assert.equal(id, MODELO.id);
+    return { ok: true, modelo: MODELO };
+  };
+  return f;
+}
+
+test('conexão que só manda modelo envia a transferência dentro do modelo aprovado', async () => {
+  const f = oficial();
+  assert.equal((await aplicaAvisoHandoff(f.deps, f.row)).status, 'ok');
+  assert.equal(f.chamadas.length, 1);
+  assert.deepEqual(f.chamadas[0]![4], { modelo: MODELO });
+  assert.match(f.chamadas[0]![3], new RegExp(`/app/inbox\\?id=${CONV}`));
+});
+
+test('conexão com texto livre continua sem modelo, mesmo com modelo_id gravado', async () => {
+  const f = oficial(); f.canal.aceitaMensagemLivre = true;
+  await aplicaAvisoHandoff(f.deps, f.row);
+  assert.equal(f.chamadas.length, 1);
+  assert.equal(f.chamadas[0]!.length, 4);
+});
+
+test('sem modelo escolhido ou com modelo que não serve, nada sai', async () => {
+  const sem = oficial(); sem.config.modelo_id = null;
+  const ruim = oficial(); ruim.deps.db.carregaModeloDoAviso = async () => ({ ok: false, motivo: 'nao_aprovado' });
+  for (const f of [sem, ruim]) {
+    assert.equal((await aplicaAvisoHandoff(f.deps, f.row)).detail, 'canal_indisponivel');
+    assert.equal(f.chamadas.length, 0);
+    assert.equal(f.marca()!.estado, 'cancelado');
+  }
+});
+
+test('leitura do modelo que falha adia, sem cancelar o aviso', async () => {
+  const f = oficial(); f.deps.db.carregaModeloDoAviso = async () => ({ ok: false, motivo: 'indeterminado' });
+  const r = await aplicaAvisoHandoff(f.deps, f.row);
+  assert.equal(r.status, 'retry'); assert.equal(r.detail, 'modelo_nao_conferido');
+  assert.equal(f.marca(), undefined); assert.equal(f.chamadas.length, 0);
+});
+
+test('modelo trocado entre a primeira leitura e a reserva cancela o envio', async () => {
+  const f = oficial(); let leituras = 0;
+  f.deps.db.carregaConfig = async () => ({ ...f.config, modelo_id: ++leituras === 1 ? MODELO.id : 'outro' });
+  assert.equal((await aplicaAvisoHandoff(f.deps, f.row)).detail, 'configuracao_alterada');
+  assert.equal(f.chamadas.length, 0);
+});
